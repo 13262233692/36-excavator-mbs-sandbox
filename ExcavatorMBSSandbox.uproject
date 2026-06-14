@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.3",
+	"Category": "Simulation",
+	"Description": "Heavy-duty open-pit mine rigid body physics simulation sandbox with 6-DOF closed-loop linkage and Hertz contact bucket",
+	"Modules": [
+		{
+			"Name": "ExcavatorMBSSandbox",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine",
+				"CoreUObject",
+				"PhysicsCore",
+				"Chaos"
+			]
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "ChaosSolverPlugin",
+			"Enabled": true
+		}
+	]
+}
