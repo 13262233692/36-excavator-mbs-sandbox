@@ -4,6 +4,8 @@
 #include "GameFramework/Actor.h"
 #include "MBS/MBSSolver.h"
 #include "MBS/MBSConstraint.h"
+#include "MBS/BucketIKSolver.h"
+#include "MBS/AntiCollisionGateway.h"
 #include "PowerShovelActor.generated.h"
 
 class UStaticMeshComponent;
@@ -103,6 +105,18 @@ struct FPowerShovelConfig
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
 	float BodyPenaltyDamping = 10000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anti-Collision")
+	bool bEnableAntiCollisionGateway = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anti-Collision")
+	float AntiCollisionPredictionHorizon = 0.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anti-Collision")
+	float GatewaySwingHeight = 3200.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Anti-Collision")
+	float GatewayBoomPivotHeight = 3200.0f;
 };
 
 UCLASS(Blueprintable, ClassGroup = (PowerShovel))
@@ -185,6 +199,15 @@ public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|MBS")
 	UMBSHydraulicCylinder* BoomHoistCylinder;
 
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|Anti-Collision")
+	UAntiCollisionGateway* AntiCollisionGateway;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|Anti-Collision")
+	FPowerShovelJointState CurrentJointState;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|Anti-Collision")
+	FPowerShovelJointState DesiredJointState;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Power Shovel|Debug")
 	bool bShowDebugForces = false;
 
@@ -230,6 +253,18 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Power Shovel")
 	float GetHoistTension() const;
 
+	UFUNCTION(BlueprintCallable, Category = "Power Shovel|Anti-Collision")
+	UAntiCollisionGateway* GetAntiCollisionGateway() const { return AntiCollisionGateway; }
+
+	UFUNCTION(BlueprintCallable, Category = "Power Shovel|Anti-Collision")
+	void AddCollisionZone(const FCollisionZone& Zone);
+
+	UFUNCTION(BlueprintCallable, Category = "Power Shovel|Anti-Collision")
+	void RemoveCollisionZone(FName ZoneName);
+
+	UFUNCTION(BlueprintCallable, Category = "Power Shovel|Anti-Collision")
+	void SetAntiCollisionGatewayEnabled(bool bEnabled);
+
 	virtual void Tick(float DeltaTime) override;
 	virtual void BeginPlay() override;
 
@@ -249,6 +284,12 @@ protected:
 	void PropagateEmergencyMode();
 	void SaveStableState();
 	void RollbackToStableState();
+
+	void UpdateJointStatesFromMBS();
+	void UpdateDesiredJointState();
+	void RunAntiCollisionCheck(float DeltaTime);
+	void ApplyGatewayLimitsToMBS(const FGatewayControlCommand& Command);
+	void InitializeAntiCollisionSystem();
 
 private:
 	bool bIsInitialized = false;

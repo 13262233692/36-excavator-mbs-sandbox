@@ -30,6 +30,8 @@ APowerShovelActor::APowerShovelActor()
 
 	MBSSolver = CreateDefaultSubobject<UMBSSolver>(TEXT("MBSSolver"));
 
+	AntiCollisionGateway = CreateDefaultSubobject<UAntiCollisionGateway>(TEXT("AntiCollisionGateway"));
+
 	bIsInitialized = false;
 	TotalPayloadMass = 0.0f;
 
@@ -70,6 +72,8 @@ void APowerShovelActor::InitializeShovel()
 	MBSSolver->FixedTimestep = ShovelConfig.FixedTimestep;
 	MBSSolver->Gravity = FVector(0, 0, -981.0f);
 	MBSSolver->Initialize();
+
+	InitializeAntiCollisionSystem();
 
 	bIsInitialized = true;
 
@@ -235,11 +239,20 @@ void APowerShovelActor::Tick(float DeltaTime)
 	DetectEmergencyStop();
 	PropagateEmergencyMode();
 
+	UpdateJointStatesFromMBS();
+	UpdateDesiredJointState();
+	RunAntiCollisionCheck(DeltaTime);
+
 	ApplyControlInputs();
 
 	if (bIsEmergencyBraking)
 	{
 		ApplyEmergencyBraking();
+	}
+
+	if (AntiCollisionGateway && AntiCollisionGateway->CurrentCommand.OverrideMode >= EGatewayOverrideMode::WarningLimit)
+	{
+		ApplyGatewayLimitsToMBS(AntiCollisionGateway->CurrentCommand);
 	}
 
 	ApplyPropelForces();
@@ -269,6 +282,11 @@ void APowerShovelActor::Tick(float DeltaTime)
 
 	UpdateMeshesFromMBS();
 	UpdateDebugDraw();
+
+	if (AntiCollisionGateway && AntiCollisionGateway->bGatewayEnabled && AntiCollisionGateway->Diagnostics.bGatewayActive)
+	{
+		AntiCollisionGateway->DrawDebugZones(GetWorld(), DeltaTime);
+	}
 
 	if (BucketComponent)
 	{
@@ -663,3 +681,195 @@ void APowerShovelActor::RollbackToStableState()
 		}
 	}
 }
+
+void APowerShovelActor::AddCollisionZone(const FCollisionZone& Zone)
+{
+	if (AntiCollisionGateway)
+	{
+		AntiCollisionGateway->AddCollisionZone(Zone);
+	}
+}
+
+void APowerShovelActor::RemoveCollisionZone(FName ZoneName)
+{
+	if (AntiCollisionGateway)
+	{
+		AntiCollisionGateway->RemoveCollisionZone(ZoneName);
+	}
+}
+
+void APowerShovelActor::SetAntiCollisionGatewayEnabled(bool bEnabled)
+{
+	if (AntiCollisionGateway)
+	{
+		AntiCollisionGateway->bGatewayEnabled = bEnabled;
+	}
+	ShovelConfig.bEnableAntiCollisionGateway = bEnabled;
+}
+
+void APowerShovelActor::InitializeAntiCollisionSystem()
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	if (!AntiCollisionGateway) return;
+
+	AntiCollisionGateway->PredictionTimeHorizon = Cfg.AntiCollisionPredictionHorizon;
+	AntiCollisionGateway->InitializeGateway(
+		Cfg.BoomLength,
+		Cfg.DipperStickLength,
+		Cfg.GatewaySwingHeight,
+		Cfg.GatewayBoomPivotHeight
+	);
+
+	AntiCollisionGateway->bGatewayEnabled = Cfg.bEnableAntiCollisionGateway;
+
+	if (AntiCollisionGateway->IKSolver)
+	{
+		AntiCollisionGateway->IKSolver->BucketMass = Cfg.BucketMass;
+	}
+
+	FCollisionZone DumpTruckZone = UCollisionZoneLibrary::CreateBoxZone(
+		TEXT("DumpTruck"),
+		FVector(1500.0f, 4000.0f, 1500.0f),
+		FVector(2000.0f, 1500.0f, 1000.0f),
+		1000.0f
+	);
+	DumpTruckZone.DebugColor = FColor::Orange;
+	DumpTruckZone.WarningRadius = 2000.0f;
+	DumpTruckZone.CriticalRadius = 1000.0f;
+	AntiCollisionGateway->AddCollisionZone(DumpTruckZone);
+
+	FCollisionZone HighWallZone = UCollisionZoneLibrary::CreateBoxZone(
+		TEXT("HighWall"),
+		FVector(-8000.0f, 0.0f, 5000.0f),
+		FVector(500.0f, 10000.0f, 5000.0f),
+		1500.0f
+	);
+	HighWallZone.DebugColor = FColor::Red;
+	HighWallZone.WarningRadius = 2500.0f;
+	HighWallZone.CriticalRadius = 1200.0f;
+	AntiCollisionGateway->AddCollisionZone(HighWallZone);
+
+	FCollisionZone CrusherZone = UCollisionZoneLibrary::CreateCylinderZone(
+		TEXT("Crusher"),
+		FVector(0.0f, -6000.0f, 1000.0f),
+		3000.0f,
+		3000.0f,
+		1500.0f
+	);
+	CrusherZone.DebugColor = FColor::Purple;
+	CrusherZone.WarningRadius = 2000.0f;
+	CrusherZone.CriticalRadius = 1000.0f;
+	AntiCollisionGateway->AddCollisionZone(CrusherZone);
+}
+
+void APowerShovelActor::UpdateJointStatesFromMBS()
+{
+	if (!SwingJoint || !BoomHingeJoint || !CrowdPrismaticJoint || !BucketPinJoint) return;
+
+	CurrentJointState.SwingAngle = FMath::RadiansToDegrees(SwingJoint->GetJointPosition());
+	CurrentJointState.BoomAngle = FMath::RadiansToDegrees(BoomHingeJoint->GetJointPosition());
+	CurrentJointState.CrowdPosition = CrowdPrismaticJoint->GetJointPosition();
+	CurrentJointState.BucketAngle = FMath::RadiansToDegrees(BucketPinJoint->GetJointPosition());
+
+	CurrentJointState.SwingVelocity = FMath::RadiansToDegrees(SwingJoint->GetJointVelocity());
+	CurrentJointState.BoomVelocity = FMath::RadiansToDegrees(BoomHingeJoint->GetJointVelocity());
+	CurrentJointState.CrowdVelocity = CrowdPrismaticJoint->GetJointVelocity();
+	CurrentJointState.BucketVelocity = FMath::RadiansToDegrees(BucketPinJoint->GetJointVelocity());
+}
+
+void APowerShovelActor::UpdateDesiredJointState()
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	DesiredJointState = CurrentJointState;
+
+	DesiredJointState.SwingVelocity = SwingInput * FMath::RadiansToDegrees(Cfg.SwingMaxVelocity);
+	DesiredJointState.CrowdVelocity = CrowdInput * Cfg.CrowdMaxVelocity;
+	DesiredJointState.BoomVelocity = HoistInput * 30.0f;
+	DesiredJointState.BucketVelocity = 0.0f;
+}
+
+void APowerShovelActor::RunAntiCollisionCheck(float DeltaTime)
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	if (!AntiCollisionGateway || !Cfg.bEnableAntiCollisionGateway || !UndercarriageBody) return;
+
+	FTransform WorldBaseTransform(
+		UndercarriageBody->State.Rotation,
+		UndercarriageBody->State.Position,
+		FVector(1.0f)
+	);
+
+	FGatewayControlCommand Command = AntiCollisionGateway->ProcessSafetyCheck(
+		CurrentJointState,
+		WorldBaseTransform,
+		DesiredJointState,
+		DeltaTime
+	);
+
+	if (Command.OverrideMode >= EGatewayOverrideMode::WarningLimit)
+	{
+		FPowerShovelJointState GatedDesired = AntiCollisionGateway->ApplyGatewayCommand(
+			DesiredJointState,
+			Command,
+			CurrentJointState
+		);
+
+		float SwingVelRad = FMath::DegreesToRadians(GatedDesired.SwingVelocity);
+		float MaxSwingVelRad = Cfg.SwingMaxVelocity;
+		SwingVelRad = FMath::Clamp(SwingVelRad, -MaxSwingVelRad, MaxSwingVelRad);
+		SwingInput = FMath::Abs(MaxSwingVelRad) > KINDA_SMALL_NUMBER ? (SwingVelRad / MaxSwingVelRad) : 0.0f;
+
+		float CrowdVel = GatedDesired.CrowdVelocity;
+		CrowdVel = FMath::Clamp(CrowdVel, -Cfg.CrowdMaxVelocity, Cfg.CrowdMaxVelocity);
+		CrowdInput = FMath::Abs(Cfg.CrowdMaxVelocity) > KINDA_SMALL_NUMBER ? (CrowdVel / Cfg.CrowdMaxVelocity) : 0.0f;
+
+		float BoomVelDeg = GatedDesired.BoomVelocity;
+		HoistInput = FMath::Clamp(BoomVelDeg / 30.0f, -1.0f, 1.0f);
+	}
+}
+
+void APowerShovelActor::ApplyGatewayLimitsToMBS(const FGatewayControlCommand& Command)
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	if (!SwingJoint || !CrowdPrismaticJoint || !HoistCableSystem || !BoomHoistCylinder) return;
+
+	float SwingTorqueCap = FMath::Min(Command.SwingTorqueLimit, Cfg.SwingMaxTorque);
+	float CrowdTorqueCap = FMath::Min(Command.CrowdTorqueLimit, Cfg.CrowdMaxForce);
+	float HoistTorqueCap = FMath::Min(Command.HoistTorqueLimit, Cfg.HoistMaxForce * Cfg.HoistDrumRadius);
+
+	float SwingTorque = SwingInput * SwingTorqueCap;
+	float CrowdTorque = CrowdInput * CrowdTorqueCap;
+	float HoistTorque = HoistInput * HoistTorqueCap;
+
+	SwingJoint->SetJointTorque(SwingTorque);
+	CrowdPrismaticJoint->SetJointTorque(CrowdTorque);
+	HoistCableSystem->SetDrumTorque(HoistTorque);
+
+	if (Command.OverrideMode >= EGatewayOverrideMode::CriticalBrake)
+	{
+		float CurSwingVel = SwingJoint->GetJointVelocity();
+		float CurCrowdVel = CrowdPrismaticJoint->GetJointVelocity();
+		float CurCableVel = HoistCableSystem->ComputeCableVelocity();
+
+		if (FMath::Abs(CurSwingVel) > KINDA_SMALL_NUMBER)
+		{
+			float BrakeTorque = -FMath::Sign(CurSwingVel) * SwingTorqueCap * Command.MaxReversalTorqueMultiplier;
+			SwingJoint->SetJointTorque(BrakeTorque);
+		}
+		if (FMath::Abs(CurCrowdVel) > KINDA_SMALL_NUMBER)
+		{
+			float BrakeForce = -FMath::Sign(CurCrowdVel) * CrowdTorqueCap * Command.MaxReversalTorqueMultiplier;
+			CrowdPrismaticJoint->SetJointTorque(BrakeForce);
+		}
+		if (FMath::Abs(CurCableVel) > KINDA_SMALL_NUMBER)
+		{
+			float BrakeTorque = -FMath::Sign(CurCableVel) * HoistTorqueCap * Command.MaxReversalTorqueMultiplier;
+			HoistCableSystem->SetDrumTorque(BrakeTorque);
+		}
+	}
+}
+
