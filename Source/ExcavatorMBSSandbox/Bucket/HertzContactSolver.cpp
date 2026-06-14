@@ -20,7 +20,8 @@ float UHertzContactSolver::ComputeCombinedRadius(float R1, float R2)
 float UHertzContactSolver::ComputeNormalForce(float Penetration, float CombinedModulus, float CombinedRadius)
 {
 	if (Penetration <= 0.0f || CombinedRadius <= 0.0f) return 0.0f;
-	return (4.0f / 3.0f) * CombinedModulus * FMath::Sqrt(CombinedRadius) * FMath::Pow(Penetration, 1.5f);
+	float Force = (4.0f / 3.0f) * CombinedModulus * FMath::Sqrt(CombinedRadius) * FMath::Pow(Penetration, 1.5f);
+	return FMath::IsFinite(Force) ? Force : 0.0f;
 }
 
 float UHertzContactSolver::ComputeContactRadius(float Penetration, float CombinedRadius)
@@ -148,12 +149,25 @@ FHertzContactResult UHertzContactSolver::SolveSpherePlaneContact(
 	FHertzContactResult Result;
 	Result.bIsInContact = Penetration > 0.0f;
 
-	if (!Result.bIsInContact)
+	if (!Result.bIsInContact || !FMath::IsFinite(Penetration) || Normal.ContainsNaN() || RelativeVelocity.ContainsNaN())
 	{
 		return Result;
 	}
 
+	float MaxAllowedPenetration = SphereRadius * Params.MaxPenetrationRatio;
+	float SoftPenetrationThreshold = SphereRadius * Params.PenetrationSoftnessThreshold;
+
+	float EffectivePen = Penetration;
+	if (Penetration > SoftPenetrationThreshold)
+	{
+		float OverRatio = (Penetration - SoftPenetrationThreshold) / FMath::Max(MaxAllowedPenetration - SoftPenetrationThreshold, KINDA_SMALL_NUMBER);
+		float SoftFactor = 1.0f - FMath::Clamp(OverRatio, 0.0f, 0.9f);
+		EffectivePen = SoftPenetrationThreshold + (Penetration - SoftPenetrationThreshold) * SoftFactor;
+	}
+	EffectivePen = FMath::Min(EffectivePen, MaxAllowedPenetration);
+
 	Result.PenetrationDepth = Penetration;
+	Result.EffectivePenetration = EffectivePen;
 	Result.ContactNormal = Normal.GetSafeNormal();
 
 	float CombinedModulus = ComputeCombinedModulus(
@@ -162,31 +176,68 @@ FHertzContactResult UHertzContactSolver::SolveSpherePlaneContact(
 
 	float CombinedRadius = SphereRadius;
 
-	float NormalForceMag = ComputeNormalForce(Penetration, CombinedModulus, CombinedRadius);
-	Result.ContactRadius = ComputeContactRadius(Penetration, CombinedRadius);
+	float NormalForceMag = ComputeNormalForce(EffectivePen, CombinedModulus, CombinedRadius);
+	Result.ContactRadius = ComputeContactRadius(EffectivePen, CombinedRadius);
 	Result.MaxContactPressure = ComputeMaxPressure(NormalForceMag, Result.ContactRadius);
 
 	float PenetrationVelocity = -FVector::DotProduct(RelativeVelocity, Result.ContactNormal);
 
+	float AbsImpactVel = FMath::Abs(PenetrationVelocity);
+	float DampingMult = 1.0f;
+	if (AbsImpactVel > Params.VelocitySoftnessThreshold)
+	{
+		float OverRatio = (AbsImpactVel - Params.VelocitySoftnessThreshold) / Params.VelocitySoftnessThreshold;
+		DampingMult = 1.0f + FMath::Min(OverRatio, Params.HighVelocityDampingBoost - 1.0f);
+	}
+	Result.DampingMultiplier = DampingMult;
+
 	float DampingForce = ComputeHuntCrossleyDamping(
-		Penetration, PenetrationVelocity,
-		Params.RestitutionCoefficient, NormalForceMag);
+		EffectivePen, PenetrationVelocity,
+		Params.RestitutionCoefficient, NormalForceMag) * DampingMult;
 
 	float TotalNormalForce = NormalForceMag + DampingForce;
+
+	if (!FMath::IsFinite(TotalNormalForce))
+	{
+		TotalNormalForce = 0.0f;
+	}
+
+	if (TotalNormalForce > Params.MaxNormalForce)
+	{
+		TotalNormalForce = Params.MaxNormalForce;
+		Result.bWasForceClamped = true;
+	}
+
 	Result.NormalForceMagnitude = TotalNormalForce;
 	Result.NormalForce = Result.ContactNormal * TotalNormalForce;
+
+	if (Result.NormalForce.ContainsNaN())
+	{
+		Result.NormalForce = FVector::ZeroVector;
+		Result.NormalForceMagnitude = 0.0f;
+	}
 
 	FVector NormalVel = Result.ContactNormal * FVector::DotProduct(RelativeVelocity, Result.ContactNormal);
 	FVector TangentialVel = RelativeVelocity - NormalVel;
 
-	static float TangentialDeflection = 0.0f;
+	static thread_local float TangentialDeflection = 0.0f;
 	Result.ShearForce = ComputeFrictionForce(
 		TangentialVel, TotalNormalForce,
 		Params.StaticFrictionCoeff, Params.DynamicFrictionCoeff,
 		Params.ViscousDamping, TangentialDeflection, DeltaTime);
 
+	if (Result.ShearForce.ContainsNaN())
+	{
+		Result.ShearForce = FVector::ZeroVector;
+	}
+
 	Result.ShearForceMagnitude = Result.ShearForce.Size();
 	Result.TotalForce = Result.NormalForce + Result.ShearForce;
+
+	if (Result.TotalForce.ContainsNaN())
+	{
+		Result.TotalForce = FVector::ZeroVector;
+	}
 
 	return Result;
 }
@@ -203,45 +254,94 @@ FHertzContactResult UHertzContactSolver::SolveSphereSphereContact(
 	FHertzContactResult Result;
 	Result.bIsInContact = Penetration > 0.0f;
 
-	if (!Result.bIsInContact)
+	if (!Result.bIsInContact || !FMath::IsFinite(Penetration) || Normal.ContainsNaN() || RelativeVelocity.ContainsNaN())
 	{
 		return Result;
 	}
 
+	float CombinedRadius = ComputeCombinedRadius(Radius1, Radius2);
+	float MaxAllowedPenetration = CombinedRadius * Params.MaxPenetrationRatio;
+	float SoftPenetrationThreshold = CombinedRadius * Params.PenetrationSoftnessThreshold;
+
+	float EffectivePen = Penetration;
+	if (Penetration > SoftPenetrationThreshold)
+	{
+		float OverRatio = (Penetration - SoftPenetrationThreshold) / FMath::Max(MaxAllowedPenetration - SoftPenetrationThreshold, KINDA_SMALL_NUMBER);
+		float SoftFactor = 1.0f - FMath::Clamp(OverRatio, 0.0f, 0.9f);
+		EffectivePen = SoftPenetrationThreshold + (Penetration - SoftPenetrationThreshold) * SoftFactor;
+	}
+	EffectivePen = FMath::Min(EffectivePen, MaxAllowedPenetration);
+
 	Result.PenetrationDepth = Penetration;
+	Result.EffectivePenetration = EffectivePen;
 	Result.ContactNormal = Normal.GetSafeNormal();
 
 	float CombinedModulus = ComputeCombinedModulus(
 		Params.YoungsModulus1, Params.YoungsModulus2,
 		Params.PoissonRatio1, Params.PoissonRatio2);
 
-	float CombinedRadius = ComputeCombinedRadius(Radius1, Radius2);
-
-	float NormalForceMag = ComputeNormalForce(Penetration, CombinedModulus, CombinedRadius);
-	Result.ContactRadius = ComputeContactRadius(Penetration, CombinedRadius);
+	float NormalForceMag = ComputeNormalForce(EffectivePen, CombinedModulus, CombinedRadius);
+	Result.ContactRadius = ComputeContactRadius(EffectivePen, CombinedRadius);
 	Result.MaxContactPressure = ComputeMaxPressure(NormalForceMag, Result.ContactRadius);
 
 	float PenetrationVelocity = -FVector::DotProduct(RelativeVelocity, Result.ContactNormal);
 
+	float AbsImpactVel = FMath::Abs(PenetrationVelocity);
+	float DampingMult = 1.0f;
+	if (AbsImpactVel > Params.VelocitySoftnessThreshold)
+	{
+		float OverRatio = (AbsImpactVel - Params.VelocitySoftnessThreshold) / Params.VelocitySoftnessThreshold;
+		DampingMult = 1.0f + FMath::Min(OverRatio, Params.HighVelocityDampingBoost - 1.0f);
+	}
+	Result.DampingMultiplier = DampingMult;
+
 	float DampingForce = ComputeHuntCrossleyDamping(
-		Penetration, PenetrationVelocity,
-		Params.RestitutionCoefficient, NormalForceMag);
+		EffectivePen, PenetrationVelocity,
+		Params.RestitutionCoefficient, NormalForceMag) * DampingMult;
 
 	float TotalNormalForce = NormalForceMag + DampingForce;
+
+	if (!FMath::IsFinite(TotalNormalForce))
+	{
+		TotalNormalForce = 0.0f;
+	}
+
+	if (TotalNormalForce > Params.MaxNormalForce)
+	{
+		TotalNormalForce = Params.MaxNormalForce;
+		Result.bWasForceClamped = true;
+	}
+
 	Result.NormalForceMagnitude = TotalNormalForce;
 	Result.NormalForce = Result.ContactNormal * TotalNormalForce;
+
+	if (Result.NormalForce.ContainsNaN())
+	{
+		Result.NormalForce = FVector::ZeroVector;
+		Result.NormalForceMagnitude = 0.0f;
+	}
 
 	FVector NormalVel = Result.ContactNormal * FVector::DotProduct(RelativeVelocity, Result.ContactNormal);
 	FVector TangentialVel = RelativeVelocity - NormalVel;
 
-	static float TangentialDeflection = 0.0f;
+	static thread_local float TangentialDeflection = 0.0f;
 	Result.ShearForce = ComputeFrictionForce(
 		TangentialVel, TotalNormalForce,
 		Params.StaticFrictionCoeff, Params.DynamicFrictionCoeff,
 		Params.ViscousDamping, TangentialDeflection, DeltaTime);
 
+	if (Result.ShearForce.ContainsNaN())
+	{
+		Result.ShearForce = FVector::ZeroVector;
+	}
+
 	Result.ShearForceMagnitude = Result.ShearForce.Size();
 	Result.TotalForce = Result.NormalForce + Result.ShearForce;
+
+	if (Result.TotalForce.ContainsNaN())
+	{
+		Result.TotalForce = FVector::ZeroVector;
+	}
 
 	return Result;
 }

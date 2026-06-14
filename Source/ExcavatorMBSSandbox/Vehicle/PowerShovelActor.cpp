@@ -38,6 +38,14 @@ APowerShovelActor::APowerShovelActor()
 	CrowdInput = 0.0f;
 	PropelLeftInput = 0.0f;
 	PropelRightInput = 0.0f;
+
+	bIsEmergencyBraking = false;
+	bIsInRecoveryMode = false;
+	PrevSwingInput = 0.0f;
+	PrevHoistInput = 0.0f;
+	PrevCrowdInput = 0.0f;
+	EmergencyBrakeTimer = 0.0f;
+	StableStateTimer = 0.0f;
 }
 
 void APowerShovelActor::OnConstruction(const FTransform& Transform)
@@ -224,8 +232,19 @@ void APowerShovelActor::Tick(float DeltaTime)
 
 	if (!bIsInitialized) return;
 
+	DetectEmergencyStop();
+	PropagateEmergencyMode();
+
 	ApplyControlInputs();
+
+	if (bIsEmergencyBraking)
+	{
+		ApplyEmergencyBraking();
+	}
+
 	ApplyPropelForces();
+	EnforceBodyVelocityLimits();
+	EnforceGroundContact();
 
 	HoistCableSystem->ComputeForces();
 	HoistCableSystem->ApplyForces();
@@ -236,6 +255,18 @@ void APowerShovelActor::Tick(float DeltaTime)
 
 	MBSSolver->Step(DeltaTime);
 
+	if (MBSSolver->CurrentState == EMBSSolverState::Emergency)
+	{
+		RollbackToStableState();
+	}
+	else if (MBSSolver->CurrentState == EMBSSolverState::Stable)
+	{
+		SaveStableState();
+	}
+
+	EnforceBodyVelocityLimits();
+	EnforceGroundContact();
+
 	UpdateMeshesFromMBS();
 	UpdateDebugDraw();
 
@@ -243,6 +274,10 @@ void APowerShovelActor::Tick(float DeltaTime)
 	{
 		TotalPayloadMass = BucketComponent->ComputeTotalPayloadMass();
 	}
+
+	PrevSwingInput = SwingInput;
+	PrevHoistInput = HoistInput;
+	PrevCrowdInput = CrowdInput;
 }
 
 void APowerShovelActor::ApplyControlInputs()
@@ -428,4 +463,203 @@ float APowerShovelActor::GetHoistTension() const
 {
 	if (HoistCableSystem) return HoistCableSystem->GetCableTension();
 	return 0.0f;
+}
+
+void APowerShovelActor::DetectEmergencyStop()
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+	bool bEmergencyStop = false;
+
+	float SwingDelta = FMath::Abs(SwingInput - PrevSwingInput);
+	float HoistDelta = FMath::Abs(HoistInput - PrevHoistInput);
+	float CrowdDelta = FMath::Abs(CrowdInput - PrevCrowdInput);
+
+	bool bSwingRapidReverse = (SwingDelta > Cfg.EmergencyStopInputThreshold) &&
+		(PrevSwingInput * SwingInput < -0.1f);
+	bool bHoistRapidReverse = (HoistDelta > Cfg.EmergencyStopInputThreshold) &&
+		(PrevHoistInput * HoistInput < -0.1f);
+	bool bCrowdRapidReverse = (CrowdDelta > Cfg.EmergencyStopInputThreshold) &&
+		(PrevCrowdInput * CrowdInput < -0.1f);
+
+	float SwingVel = SwingJoint ? FMath::Abs(SwingJoint->GetJointVelocity()) : 0.0f;
+	float CrowdVel = CrowdPrismaticJoint ? FMath::Abs(CrowdPrismaticJoint->GetJointVelocity()) : 0.0f;
+
+	bool bOverspeedJoint = (SwingVel > Cfg.EmergencyStopVelocityThreshold) ||
+		(CrowdVel > Cfg.EmergencyStopVelocityThreshold);
+
+	bEmergencyStop = bSwingRapidReverse || bHoistRapidReverse || bCrowdRapidReverse || bOverspeedJoint;
+
+	if (bEmergencyStop && !bIsEmergencyBraking)
+	{
+		bIsEmergencyBraking = true;
+		EmergencyBrakeTimer = 0.5f;
+	}
+	else if (bIsEmergencyBraking)
+	{
+		EmergencyBrakeTimer -= GetWorld() ? GetWorld()->GetDeltaSeconds() : 0.016f;
+		if (EmergencyBrakeTimer <= 0.0f)
+		{
+			bIsEmergencyBraking = false;
+		}
+	}
+}
+
+void APowerShovelActor::ApplyEmergencyBraking()
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	if (SwingJoint)
+	{
+		float SwingVel = SwingJoint->GetJointVelocity();
+		float BrakeTorque = -FMath::Sign(SwingVel) * Cfg.SwingMaxTorque * Cfg.BrakingTorqueMultiplier;
+		SwingJoint->SetJointTorque(BrakeTorque);
+	}
+
+	if (CrowdPrismaticJoint)
+	{
+		float CrowdVel = CrowdPrismaticJoint->GetJointVelocity();
+		float BrakeForce = -FMath::Sign(CrowdVel) * Cfg.CrowdMaxForce * Cfg.BrakingTorqueMultiplier;
+		CrowdPrismaticJoint->SetJointTorque(BrakeForce);
+	}
+
+	if (HoistCableSystem)
+	{
+		float CableVel = HoistCableSystem->ComputeCableVelocity();
+		float BrakeTorque = -FMath::Sign(CableVel) * Cfg.HoistMaxForce * Cfg.HoistDrumRadius * Cfg.BrakingTorqueMultiplier;
+		HoistCableSystem->SetDrumTorque(BrakeTorque);
+	}
+
+	if (BoomHoistCylinder)
+	{
+		BoomHoistCylinder->DesiredVelocity = 0.0f;
+		BoomHoistCylinder->CurrentPressure = FMath::Min(BoomHoistCylinder->CurrentPressure * 1.5f, 35000000.0f);
+	}
+}
+
+void APowerShovelActor::EnforceBodyVelocityLimits()
+{
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+
+	TArray<UMBSRigidBody*> Bodies = { UndercarriageBody, SwingFrameBody, BoomBody, DipperStickBody, BucketBody };
+
+	for (UMBSRigidBody* Body : Bodies)
+	{
+		if (!Body) continue;
+
+		FVector LinVel = Body->State.LinearVelocity;
+		float LinSpeed = LinVel.Size();
+		if (LinSpeed > Cfg.MaxBodyLinearVelocity)
+		{
+			Body->State.LinearVelocity = LinVel.GetSafeNormal() * Cfg.MaxBodyLinearVelocity;
+		}
+		if (Body->State.LinearVelocity.ContainsNaN())
+		{
+			Body->State.LinearVelocity = FVector::ZeroVector;
+		}
+
+		FVector AngVel = Body->State.AngularVelocity;
+		float AngSpeed = AngVel.Size();
+		if (AngSpeed > Cfg.MaxBodyAngularVelocity)
+		{
+			Body->State.AngularVelocity = AngVel.GetSafeNormal() * Cfg.MaxBodyAngularVelocity;
+		}
+		if (Body->State.AngularVelocity.ContainsNaN())
+		{
+			Body->State.AngularVelocity = FVector::ZeroVector;
+		}
+
+		if (Body->State.Position.ContainsNaN())
+		{
+			Body->State.Position = SavedUndercarriagePos;
+		}
+	}
+}
+
+void APowerShovelActor::EnforceGroundContact()
+{
+	if (!UndercarriageBody) return;
+
+	const FPowerShovelConfig& Cfg = ShovelConfig;
+	float CurrentZ = UndercarriageBody->State.Position.Z;
+
+	if (CurrentZ < Cfg.BodyGroundZ)
+	{
+		float Penetration = Cfg.BodyGroundZ - CurrentZ;
+		float ZVel = UndercarriageBody->State.LinearVelocity.Z;
+
+		float SpringForce = Cfg.BodyPenaltySpringK * Penetration;
+		float DampingForce = Cfg.BodyPenaltyDamping * FMath::Max(0.0f, -ZVel);
+
+		UndercarriageBody->State.LinearVelocity.Z += (SpringForce + DampingForce) / FMath::Max(UndercarriageBody->Mass, 1.0f) * 0.001f;
+		UndercarriageBody->State.Position.Z = Cfg.BodyGroundZ;
+	}
+
+	const float MaxLiftHeight = 500.0f;
+	if (CurrentZ > Cfg.BodyGroundZ + MaxLiftHeight)
+	{
+		UndercarriageBody->State.Position.Z = Cfg.BodyGroundZ + MaxLiftHeight;
+		UndercarriageBody->State.LinearVelocity.Z = FMath::Min(0.0f, UndercarriageBody->State.LinearVelocity.Z * 0.1f);
+	}
+}
+
+void APowerShovelActor::PropagateEmergencyMode()
+{
+	bool bEmergency = (MBSSolver && MBSSolver->CurrentState == EMBSSolverState::Emergency) ||
+		(MBSSolver && MBSSolver->CurrentState == EMBSSolverState::Recovery) ||
+		bIsEmergencyBraking;
+
+	TArray<UMBSJoint*> Joints = { SwingJoint, BoomHingeJoint, CrowdPrismaticJoint, BucketPinJoint };
+	for (UMBSJoint* Joint : Joints)
+	{
+		if (Joint) Joint->SetEmergencyMode(bEmergency);
+	}
+
+	TArray<UMBSConstraint*> Constraints = { HoistCableSystem, BoomHoistCylinder };
+	for (UMBSConstraint* Constraint : Constraints)
+	{
+		if (Constraint) Constraint->SetEmergencyMode(bEmergency);
+	}
+
+	bIsInRecoveryMode = (MBSSolver && MBSSolver->CurrentState == EMBSSolverState::Recovery);
+}
+
+void APowerShovelActor::SaveStableState()
+{
+	if (!UndercarriageBody) return;
+
+	StableStateTimer += GetWorld() ? GetWorld()->GetDeltaSeconds() : 0.016f;
+	if (StableStateTimer < 0.2f) return;
+	StableStateTimer = 0.0f;
+
+	SavedUndercarriagePos = UndercarriageBody->State.Position;
+	SavedUndercarriageRot = UndercarriageBody->State.Rotation;
+	SavedUndercarriageLinVel = UndercarriageBody->State.LinearVelocity;
+	SavedUndercarriageAngVel = UndercarriageBody->State.AngularVelocity;
+}
+
+void APowerShovelActor::RollbackToStableState()
+{
+	if (!UndercarriageBody) return;
+
+	UndercarriageBody->State.Position = SavedUndercarriagePos;
+	UndercarriageBody->State.Rotation = SavedUndercarriageRot;
+	UndercarriageBody->State.LinearVelocity = SavedUndercarriageLinVel * 0.1f;
+	UndercarriageBody->State.AngularVelocity = SavedUndercarriageAngVel * 0.1f;
+
+	TArray<UMBSRigidBody*> ChildBodies = { SwingFrameBody, BoomBody, DipperStickBody, BucketBody };
+	for (UMBSRigidBody* Body : ChildBodies)
+	{
+		if (!Body) continue;
+		Body->State.LinearVelocity *= 0.05f;
+		Body->State.AngularVelocity *= 0.05f;
+	}
+
+	TArray<UMBSJoint*> Joints = { SwingJoint, BoomHingeJoint, CrowdPrismaticJoint, BucketPinJoint };
+	for (UMBSJoint* Joint : Joints)
+	{
+		if (Joint)
+		{
+			Joint->SetJointVelocity(Joint->GetJointVelocity() * 0.05f);
+		}
+	}
 }

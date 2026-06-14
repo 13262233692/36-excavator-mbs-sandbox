@@ -57,6 +57,30 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Actuation")
 	float MaxVelocity = 2.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float TorqueRampingTime = 0.05f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float AbsoluteMaxTorque = 5000000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float EmergencyTorqueMultiplier = 0.3f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float EmergencyFrictionMultiplier = 3.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float EmergencyVelocityMultiplier = 0.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float VelocitySoftLimitRatio = 0.9f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float StaticFrictionMultiplier = 1.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	bool bIsInEmergencyMode = false;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "MBS|Hierarchy")
 	TObjectPtr<UMBSRigidBody> ParentBody;
 
@@ -99,7 +123,22 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MBS")
 	void ApplyJointLimits();
 
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	void SetEmergencyMode(bool bEmergency);
+
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	void ResetRamping();
+
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	virtual void UpdateStability(float DeltaTime);
+
 	FVector GetJointAxisVector() const;
+
+	float RampTorque(float TargetTorque, float DeltaTime);
+
+	float SanitizeTorqueValue(float Torque) const;
+
+	void ApplyVelocitySoftClamp();
 
 	int32 JointIndex;
 	float q;
@@ -115,6 +154,9 @@ public:
 	float d_inv;
 
 protected:
+
+private:
+	float PreviousAppliedTorque = 0.0f;
 };
 
 UCLASS(BlueprintType, ClassGroup = (MBS))

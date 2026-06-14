@@ -16,6 +16,15 @@ UMBSJoint::UMBSJoint()
 	ViscousFrictionCoeff = 0.0f;
 	MaxTorque = 100000.0f;
 	MaxVelocity = 2.0f;
+	TorqueRampingTime = 0.05f;
+	AbsoluteMaxTorque = 5000000.0f;
+	EmergencyTorqueMultiplier = 0.3f;
+	EmergencyFrictionMultiplier = 3.0f;
+	EmergencyVelocityMultiplier = 0.5f;
+	VelocitySoftLimitRatio = 0.9f;
+	StaticFrictionMultiplier = 1.5f;
+	bIsInEmergencyMode = false;
+	PreviousAppliedTorque = 0.0f;
 	JointIndex = -1;
 	q = 0.0f;
 	qd = 0.0f;
@@ -69,7 +78,16 @@ void UMBSJoint::SetJointVelocity(float InVelocity)
 
 void UMBSJoint::SetJointTorque(float InTorque)
 {
-	InTorque = FMath::Clamp(InTorque, -MaxTorque, MaxTorque);
+	float EffectiveMaxTorque = MaxTorque;
+	if (bIsInEmergencyMode)
+	{
+		EffectiveMaxTorque *= EmergencyTorqueMultiplier;
+	}
+	EffectiveMaxTorque = FMath::Min(EffectiveMaxTorque, AbsoluteMaxTorque);
+
+	InTorque = SanitizeTorqueValue(InTorque);
+	InTorque = FMath::Clamp(InTorque, -EffectiveMaxTorque, EffectiveMaxTorque);
+
 	JointState.Torque = InTorque;
 	tau = InTorque;
 }
@@ -77,15 +95,23 @@ void UMBSJoint::SetJointTorque(float InTorque)
 float UMBSJoint::ComputeFrictionTorque(float Velocity) const
 {
 	float FrictionTorque = 0.0f;
+	float EffCoulomb = CoulombFrictionTorque;
+	float EffViscous = ViscousFrictionCoeff;
+
+	if (bIsInEmergencyMode)
+	{
+		EffCoulomb *= EmergencyFrictionMultiplier;
+		EffViscous *= EmergencyFrictionMultiplier;
+	}
 
 	if (FMath::Abs(Velocity) > KINDA_SMALL_NUMBER)
 	{
 		float Sign = FMath::Sign(Velocity);
-		FrictionTorque = Sign * CoulombFrictionTorque + ViscousFrictionCoeff * Velocity;
+		FrictionTorque = Sign * EffCoulomb + EffViscous * Velocity;
 	}
 	else
 	{
-		float StaticFriction = CoulombFrictionTorque * 1.1f;
+		float StaticFriction = EffCoulomb * StaticFrictionMultiplier;
 		FrictionTorque = FMath::Clamp(tau, -StaticFriction, StaticFriction);
 	}
 
@@ -95,6 +121,10 @@ float UMBSJoint::ComputeFrictionTorque(float Velocity) const
 void UMBSJoint::ApplyJointLimits()
 {
 	if (!bEnableLimits) return;
+
+	float SoftLimitMargin = (UpperLimit - LowerLimit) * (1.0f - VelocitySoftLimitRatio);
+	float SoftLower = LowerLimit + SoftLimitMargin;
+	float SoftUpper = UpperLimit - SoftLimitMargin;
 
 	if (JointState.Position < LowerLimit)
 	{
@@ -112,6 +142,92 @@ void UMBSJoint::ApplyJointLimits()
 			JointState.Velocity = 0;
 		}
 	}
+	else if (JointState.Position < SoftLower && JointState.Velocity < 0)
+	{
+		float SoftRatio = (SoftLower - JointState.Position) / FMath::Max(SoftLimitMargin, KINDA_SMALL_NUMBER);
+		JointState.Velocity *= (1.0f - SoftRatio * 0.8f);
+	}
+	else if (JointState.Position > SoftUpper && JointState.Velocity > 0)
+	{
+		float SoftRatio = (JointState.Position - SoftUpper) / FMath::Max(SoftLimitMargin, KINDA_SMALL_NUMBER);
+		JointState.Velocity *= (1.0f - SoftRatio * 0.8f);
+	}
+}
+
+void UMBSJoint::SetEmergencyMode(bool bEmergency)
+{
+	bIsInEmergencyMode = bEmergency;
+}
+
+void UMBSJoint::ResetRamping()
+{
+	PreviousAppliedTorque = 0.0f;
+}
+
+void UMBSJoint::UpdateStability(float DeltaTime)
+{
+	ApplyVelocitySoftClamp();
+}
+
+float UMBSJoint::RampTorque(float TargetTorque, float DeltaTime)
+{
+	if (TorqueRampingTime <= KINDA_SMALL_NUMBER || DeltaTime <= KINDA_SMALL_NUMBER)
+	{
+		PreviousAppliedTorque = TargetTorque;
+		return TargetTorque;
+	}
+
+	float EffectiveMaxTorque = bIsInEmergencyMode
+		? FMath::Min(MaxTorque * EmergencyTorqueMultiplier, AbsoluteMaxTorque)
+		: FMath::Min(MaxTorque, AbsoluteMaxTorque);
+
+	float MaxChangePerStep = (EffectiveMaxTorque * DeltaTime) / TorqueRampingTime;
+	float Diff = TargetTorque - PreviousAppliedTorque;
+
+	if (FMath::Abs(Diff) <= MaxChangePerStep)
+	{
+		PreviousAppliedTorque = TargetTorque;
+	}
+	else
+	{
+		PreviousAppliedTorque += FMath::Sign(Diff) * MaxChangePerStep;
+	}
+
+	return PreviousAppliedTorque;
+}
+
+float UMBSJoint::SanitizeTorqueValue(float Torque) const
+{
+	if (!FMath::IsFinite(Torque))
+	{
+		return 0.0f;
+	}
+	return FMath::Clamp(Torque, -AbsoluteMaxTorque, AbsoluteMaxTorque);
+}
+
+void UMBSJoint::ApplyVelocitySoftClamp()
+{
+	float EffectiveMaxVel = MaxVelocity;
+	if (bIsInEmergencyMode)
+	{
+		EffectiveMaxVel *= EmergencyVelocityMultiplier;
+	}
+
+	float SoftVelLimit = EffectiveMaxVel * VelocitySoftLimitRatio;
+	float AbsVel = FMath::Abs(JointState.Velocity);
+
+	if (AbsVel > EffectiveMaxVel)
+	{
+		JointState.Velocity = FMath::Sign(JointState.Velocity) * EffectiveMaxVel;
+	}
+	else if (AbsVel > SoftVelLimit)
+	{
+		float OverRatio = (AbsVel - SoftVelLimit) / FMath::Max(EffectiveMaxVel - SoftVelLimit, KINDA_SMALL_NUMBER);
+		float DampingFactor = 1.0f - OverRatio * 0.9f;
+		JointState.Velocity *= DampingFactor;
+	}
+
+	qd = JointState.Velocity;
 }
 
 UMBSRevoluteJoint::UMBSRevoluteJoint()

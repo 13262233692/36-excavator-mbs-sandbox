@@ -79,6 +79,30 @@ struct FPowerShovelConfig
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Physics")
 	float FixedTimestep = 1.0f / 240.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float EmergencyStopInputThreshold = 0.7f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float EmergencyStopVelocityThreshold = 1.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float BrakingTorqueMultiplier = 2.5f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float MaxBodyLinearVelocity = 2000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float MaxBodyAngularVelocity = 5.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float BodyGroundZ = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float BodyPenaltySpringK = 50000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float BodyPenaltyDamping = 10000.0f;
 };
 
 UCLASS(Blueprintable, ClassGroup = (PowerShovel))
@@ -167,6 +191,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Power Shovel|Debug")
 	bool bShowDebugJoints = false;
 
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|Stability")
+	bool bIsEmergencyBraking = false;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Power Shovel|Stability")
+	bool bIsInRecoveryMode = false;
+
 	UFUNCTION(BlueprintCallable, Category = "Power Shovel")
 	void InitializeShovel();
 
@@ -212,7 +242,26 @@ protected:
 	void ApplyPropelForces();
 	void UpdateDebugDraw();
 
+	void DetectEmergencyStop();
+	void ApplyEmergencyBraking();
+	void EnforceBodyVelocityLimits();
+	void EnforceGroundContact();
+	void PropagateEmergencyMode();
+	void SaveStableState();
+	void RollbackToStableState();
+
 private:
 	bool bIsInitialized = false;
 	float TotalPayloadMass = 0.0f;
+
+	float PrevSwingInput = 0.0f;
+	float PrevHoistInput = 0.0f;
+	float PrevCrowdInput = 0.0f;
+	float EmergencyBrakeTimer = 0.0f;
+
+	FVector SavedUndercarriagePos = FVector::ZeroVector;
+	FQuat SavedUndercarriageRot = FQuat::Identity;
+	FVector SavedUndercarriageLinVel = FVector::ZeroVector;
+	FVector SavedUndercarriageAngVel = FVector::ZeroVector;
+	float StableStateTimer = 0.0f;
 };

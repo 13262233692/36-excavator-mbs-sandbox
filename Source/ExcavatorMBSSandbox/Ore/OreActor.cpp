@@ -45,6 +45,23 @@ AOreActor::AOreActor()
 	Gravity = FVector(0, 0, -981.0f);
 
 	bDrawDebug = false;
+
+	MaxLinearVelocity = 3000.0f;
+	MaxAngularVelocity = 10.0f;
+	MaxForcePerStep = 5000000.0f;
+	MaxTorquePerStep = 500000.0f;
+	MaxPositionOffsetPerStep = 200.0f;
+	EnergyExplosionThreshold = 1.0e8f;
+	WorldZMin = -1000.0f;
+	WorldZMax = 20000.0f;
+	WorldXYMax = 100000.0f;
+	StabilityViolationCount = 0;
+	bIsInStableState = true;
+	SavedPosition = FVector::ZeroVector;
+	SavedRotation = FQuat::Identity;
+	SavedLinearVelocity = FVector::ZeroVector;
+	SavedAngularVelocity = FVector::ZeroVector;
+	StableStateTimer = 0.0f;
 }
 
 void AOreActor::BeginPlay()
@@ -80,9 +97,20 @@ void AOreActor::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
+	SanitizeState();
+
 	if (!bIsAttached)
 	{
+		SaveStableState();
 		UpdatePhysics(DeltaTime);
+		SanitizeState();
+
+		if (CheckEnergyExplosion())
+		{
+			RollbackToStableState();
+		}
+
+		EnforceWorldBounds();
 	}
 	else if (AttachedBucket.IsValid())
 	{
@@ -134,7 +162,9 @@ void AOreActor::UpdatePhysics(float DeltaTime)
 {
 	TotalForce += Gravity * OreMass;
 
+	EnforceForceTorqueLimits();
 	IntegrateSemiImplicitEuler(DeltaTime);
+	EnforceVelocityLimits();
 
 	bIsGrounded = CheckGroundCollision(0.0f);
 	if (bIsGrounded)
@@ -148,19 +178,46 @@ void AOreActor::UpdatePhysics(float DeltaTime)
 
 void AOreActor::IntegrateSemiImplicitEuler(float DeltaTime)
 {
+	if (OreMass <= KINDA_SMALL_NUMBER) OreMass = 1.0f;
+
 	LinearAcceleration = TotalForce / OreMass;
 
 	FVector LinearDampingForce = -LinearVelocity * LinearDamping * OreMass;
 	LinearAcceleration += LinearDampingForce / OreMass;
 
+	if (LinearAcceleration.ContainsNaN())
+	{
+		LinearAcceleration = FVector::ZeroVector;
+	}
+
 	LinearVelocity += LinearAcceleration * DeltaTime;
 
-	FVector NewPos = GetActorLocation() + LinearVelocity * DeltaTime;
+	FVector CurrentPos = GetActorLocation();
+	FVector PositionDelta = LinearVelocity * DeltaTime;
+
+	if (PositionDelta.Size() > MaxPositionOffsetPerStep)
+	{
+		PositionDelta = PositionDelta.GetSafeNormal() * MaxPositionOffsetPerStep;
+		LinearVelocity = PositionDelta / FMath::Max(DeltaTime, KINDA_SMALL_NUMBER);
+		StabilityViolationCount++;
+	}
+
+	FVector NewPos = CurrentPos + PositionDelta;
+	if (NewPos.ContainsNaN())
+	{
+		NewPos = SavedPosition;
+		LinearVelocity = SavedLinearVelocity * 0.1f;
+		StabilityViolationCount++;
+	}
 	SetActorLocation(NewPos);
 
 	FVector AngularDampingTorque = -AngularVelocity * AngularDamping;
 
 	FVector Inertia = GetInertiaTensorDiagonal();
+	Inertia.X = FMath::Max(Inertia.X, 0.001f);
+	Inertia.Y = FMath::Max(Inertia.Y, 0.001f);
+	Inertia.Z = FMath::Max(Inertia.Z, 0.001f);
+
 	AngularAcceleration = FVector(
 		TotalTorque.X / Inertia.X,
 		TotalTorque.Y / Inertia.Y,
@@ -168,12 +225,27 @@ void AOreActor::IntegrateSemiImplicitEuler(float DeltaTime)
 	);
 	AngularAcceleration += AngularDampingTorque.ComponentDiv(Inertia);
 
+	if (AngularAcceleration.ContainsNaN())
+	{
+		AngularAcceleration = FVector::ZeroVector;
+	}
+
 	AngularVelocity += AngularAcceleration * DeltaTime;
 
 	FQuat CurrentRot = GetActorQuat();
 	FQuat DeltaRot = FQuat(AngularVelocity * 0.5f, 0.0f) * CurrentRot * DeltaTime;
 	FQuat NewRot = CurrentRot + DeltaRot;
-	NewRot.Normalize();
+
+	if (NewRot.ContainsNaN())
+	{
+		NewRot = SavedRotation;
+		AngularVelocity = SavedAngularVelocity * 0.1f;
+		StabilityViolationCount++;
+	}
+	else
+	{
+		NewRot.Normalize();
+	}
 	SetActorRotation(NewRot);
 }
 
@@ -290,5 +362,157 @@ void AOreActor::UpdateContacts(float DeltaTime)
 		{
 			Contacts.RemoveAt(i);
 		}
+	}
+}
+
+void AOreActor::EnforceVelocityLimits()
+{
+	float LinSpeed = LinearVelocity.Size();
+	if (LinSpeed > MaxLinearVelocity)
+	{
+		LinearVelocity = LinearVelocity.GetSafeNormal() * MaxLinearVelocity;
+		StabilityViolationCount++;
+	}
+
+	float AngSpeed = AngularVelocity.Size();
+	if (AngSpeed > MaxAngularVelocity)
+	{
+		AngularVelocity = AngularVelocity.GetSafeNormal() * MaxAngularVelocity;
+		StabilityViolationCount++;
+	}
+}
+
+void AOreActor::EnforceForceTorqueLimits()
+{
+	float ForceMag = TotalForce.Size();
+	if (ForceMag > MaxForcePerStep)
+	{
+		TotalForce = TotalForce.GetSafeNormal() * MaxForcePerStep;
+		StabilityViolationCount++;
+	}
+
+	float TorqueMag = TotalTorque.Size();
+	if (TorqueMag > MaxTorquePerStep)
+	{
+		TotalTorque = TotalTorque.GetSafeNormal() * MaxTorquePerStep;
+		StabilityViolationCount++;
+	}
+}
+
+void AOreActor::EnforceWorldBounds()
+{
+	FVector Pos = GetActorLocation();
+	bool bOutOfBounds = false;
+
+	if (Pos.Z < WorldZMin)
+	{
+		Pos.Z = WorldZMin + OreRadius + 10.0f;
+		LinearVelocity.Z = FMath::Max(0.0f, LinearVelocity.Z);
+		bOutOfBounds = true;
+	}
+	else if (Pos.Z > WorldZMax)
+	{
+		Pos.Z = WorldZMax;
+		LinearVelocity.Z = FMath::Min(0.0f, LinearVelocity.Z);
+		bOutOfBounds = true;
+	}
+
+	float XYMag = FMath::Sqrt(Pos.X * Pos.X + Pos.Y * Pos.Y);
+	if (XYMag > WorldXYMax)
+	{
+		FVector XYDir = FVector(Pos.X, Pos.Y, 0.0f).GetSafeNormal();
+		Pos.X = XYDir.X * WorldXYMax;
+		Pos.Y = XYDir.Y * WorldXYMax;
+		FVector LinVelXY = FVector(LinearVelocity.X, LinearVelocity.Y, 0.0f);
+		if (FVector::DotProduct(LinVelXY, XYDir) > 0)
+		{
+			LinearVelocity.X -= XYDir.X * FVector::DotProduct(LinVelXY, XYDir) * 0.5f;
+			LinearVelocity.Y -= XYDir.Y * FVector::DotProduct(LinVelXY, XYDir) * 0.5f;
+		}
+		bOutOfBounds = true;
+	}
+
+	if (bOutOfBounds)
+	{
+		SetActorLocation(Pos);
+		StabilityViolationCount++;
+	}
+}
+
+bool AOreActor::CheckEnergyExplosion()
+{
+	float KE = GetKineticEnergy();
+	if (!FMath::IsFinite(KE) || KE > EnergyExplosionThreshold)
+	{
+		StabilityViolationCount++;
+		bIsInStableState = false;
+		return true;
+	}
+	bIsInStableState = true;
+	return false;
+}
+
+void AOreActor::RollbackToStableState()
+{
+	SetActorLocation(SavedPosition);
+	SetActorRotation(SavedRotation);
+	LinearVelocity = SavedLinearVelocity * 0.05f;
+	AngularVelocity = SavedAngularVelocity * 0.05f;
+	TotalForce = FVector::ZeroVector;
+	TotalTorque = FVector::ZeroVector;
+	bIsInStableState = true;
+}
+
+void AOreActor::SaveStableState()
+{
+	StableStateTimer += GetWorld() ? GetWorld()->GetDeltaSeconds() : 0.016f;
+	if (StableStateTimer < 0.1f) return;
+	StableStateTimer = 0.0f;
+
+	if (bIsInStableState && !bIsAttached)
+	{
+		SavedPosition = GetActorLocation();
+		SavedRotation = GetActorQuat();
+		SavedLinearVelocity = LinearVelocity;
+		SavedAngularVelocity = AngularVelocity;
+	}
+}
+
+void AOreActor::SanitizeState()
+{
+	if (LinearVelocity.ContainsNaN())
+	{
+		LinearVelocity = FVector::ZeroVector;
+		StabilityViolationCount++;
+	}
+	if (AngularVelocity.ContainsNaN())
+	{
+		AngularVelocity = FVector::ZeroVector;
+		StabilityViolationCount++;
+	}
+	if (TotalForce.ContainsNaN())
+	{
+		TotalForce = FVector::ZeroVector;
+		StabilityViolationCount++;
+	}
+	if (TotalTorque.ContainsNaN())
+	{
+		TotalTorque = FVector::ZeroVector;
+		StabilityViolationCount++;
+	}
+	if (LinearAcceleration.ContainsNaN())
+	{
+		LinearAcceleration = FVector::ZeroVector;
+	}
+	if (AngularAcceleration.ContainsNaN())
+	{
+		AngularAcceleration = FVector::ZeroVector;
+	}
+
+	FVector Pos = GetActorLocation();
+	if (Pos.ContainsNaN())
+	{
+		SetActorLocation(SavedPosition);
+		StabilityViolationCount++;
 	}
 }

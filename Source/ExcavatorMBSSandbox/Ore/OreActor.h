@@ -121,6 +121,39 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Debug")
 	bool bDrawDebug = false;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float MaxLinearVelocity = 3000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float MaxAngularVelocity = 10.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float MaxForcePerStep = 5000000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float MaxTorquePerStep = 500000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float MaxPositionOffsetPerStep = 200.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float EnergyExplosionThreshold = 1.0e8f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float WorldZMin = -1000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float WorldZMax = 20000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Ore|Stability")
+	float WorldXYMax = 100000.0f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ore|Stability")
+	int32 StabilityViolationCount = 0;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Ore|Stability")
+	bool bIsInStableState = true;
+
 	UFUNCTION(BlueprintCallable, Category = "Ore")
 	void InitializeOre();
 
@@ -174,9 +207,23 @@ protected:
 	void ComputeInertiaTensor();
 	void IntegrateSemiImplicitEuler(float DeltaTime);
 
+	void EnforceVelocityLimits();
+	void EnforceForceTorqueLimits();
+	void EnforceWorldBounds();
+	bool CheckEnergyExplosion();
+	void RollbackToStableState();
+	void SaveStableState();
+	void SanitizeState();
+
 private:
 	FVector InertiaTensorDiagonal;
 	TWeakObjectPtr<USceneComponent> AttachedBucket;
 	FVector RelativeAttachPosition;
 	FQuat RelativeAttachRotation;
+
+	FVector SavedPosition;
+	FQuat SavedRotation;
+	FVector SavedLinearVelocity;
+	FVector SavedAngularVelocity;
+	float StableStateTimer = 0.0f;
 };

@@ -27,6 +27,18 @@ struct FMBSConstraintState
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS")
 	float AppliedForce = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS")
+	float RawUnclampedForce = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS")
+	float EffectiveStiffness = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS")
+	float EffectiveDamping = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS")
+	bool bWasClamped = false;
 };
 
 UCLASS(BlueprintType, Abstract, ClassGroup = (MBS))
@@ -64,6 +76,27 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Actuation", meta = (EditCondition = "bIsActuated"))
 	float DesiredVelocity = 0.0f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float ForceRampingTime = 0.03f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float AbsoluteMaxForce = 5000000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float SoftnessVelocityThreshold = 200.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float MinStiffnessRatio = 0.1f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float EmergencyStiffnessMultiplier = 0.2f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float EmergencyDampingMultiplier = 5.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	bool bIsInEmergencyMode = false;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "MBS|Hierarchy")
 	TObjectPtr<UMBSRigidBody> BodyA;
 
@@ -94,9 +127,25 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "MBS")
 	virtual float ComputeVelocity() const;
 
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	void SetEmergencyMode(bool bEmergency);
+
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	void ResetRamping();
+
+	UFUNCTION(BlueprintCallable, Category = "MBS|Stability")
+	virtual void UpdateStabilityParams(float DeltaTime);
+
 	int32 ConstraintIndex;
 
 protected:
+	float RampForce(float TargetForce, float DeltaTime);
+	float ComputeAdaptiveStiffness(float VelocityErrorMagnitude) const;
+	float ComputeAdaptiveDamping(float VelocityErrorMagnitude) const;
+	float SanitizeForceValue(float Force) const;
+
+private:
+	float PreviousAppliedForce = 0.0f;
 };
 
 UCLASS(BlueprintType, ClassGroup = (MBS))
@@ -207,6 +256,15 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Drum")
 	float DrumCoulombFriction = 100.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float MaxCableTension = 2000000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float CableSoftnessVelocityThreshold = 500.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "MBS|Stability")
+	float CableMinStiffnessRatio = 0.05f;
 
 	UFUNCTION(BlueprintCallable, Category = "MBS")
 	float ComputeCableLength() const;

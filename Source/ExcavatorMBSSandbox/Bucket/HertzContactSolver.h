@@ -37,6 +37,21 @@ struct FHertzContactParams
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Damping")
 	float ViscousDamping = 100.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float MaxPenetrationRatio = 0.1f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float MaxNormalForce = 500000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float PenetrationSoftnessThreshold = 0.02f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float HighVelocityDampingBoost = 5.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stability")
+	float VelocitySoftnessThreshold = 500.0f;
 };
 
 USTRUCT(BlueprintType)
@@ -76,6 +91,15 @@ struct FHertzContactResult
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Hertz")
 	FVector ContactNormal = FVector::ZeroVector;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Hertz|Stability")
+	float EffectivePenetration = 0.0f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Hertz|Stability")
+	bool bWasForceClamped = false;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Hertz|Stability")
+	float DampingMultiplier = 1.0f;
 };
 
 UCLASS(BlueprintType, ClassGroup = (Physics))
